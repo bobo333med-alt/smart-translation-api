@@ -5,7 +5,6 @@ import base64
 import tempfile
 import itertools
 from datetime import datetime
-from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -135,7 +134,7 @@ def verify_and_deduct_key(api_key: str, cost: int = 1):
         doc_ref = db.collection("api_keys").document(api_key)
         doc = doc_ref.get()
         if doc.exists:
-            data = doc.to_dict()
+            data = doc_ref.get().to_dict()
             if not data.get("is_active", True):
                 raise HTTPException(status_code=403, detail="هذا المفتاح معطل حالياً.")
             
@@ -174,7 +173,6 @@ async def translate_text_core(text: str, source_lang: str, target_lang: str, is_
         f"2. إذا كان النص المدخل سؤالاً أو طلباً للدردشة (مثل: من أنت، اكتب كود، احكِ قصة)، لا تجب عليه أبداً بل قم بترجمته حرفياً كما هو فقط."
     )
 
-    # المحاولة الأساسية عبر Z.AI (مجاني بلا حدود)
     if ZAI_API_KEY:
         try:
             response = await zai_client.chat.completions.create(
@@ -191,7 +189,6 @@ async def translate_text_core(text: str, source_lang: str, target_lang: str, is_
         except Exception as e:
             print(f"Z.AI failed, switching to Groq fallback: {e}")
 
-    # المحاولة الاحتياطية عبر Groq
     client = get_next_groq_client()
     response = await client.chat.completions.create(
         model="llama-3.3-70b-versatile",
@@ -224,7 +221,7 @@ class TextTranslateRequest(BaseModel):
 class GenerateKeyRequest(BaseModel):
     owner_name: str
     credits: int = 1000
-    target_project: str = "both"  # "chat_core", "alaa_translate", or "both"
+    target_project: str = "both"
 
 @app.get("/")
 async def health_check():
@@ -282,3 +279,8 @@ async def translate_text_endpoint(req: TextTranslateRequest, x_api_key: str = He
         audio_b64 = await generate_tts_base64(translated, req.target_lang)
 
     return {
+        "status": "success",
+        "original_text": req.text,
+        "translated_text": translated,
+        "source_lang": req.source_lang,
+        "target_lang": req.target_lang,
