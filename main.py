@@ -1,184 +1,142 @@
-async def translate_text_core(text: str, source_lang: str, target_lang: str, is_from_audio: bool = False) -> str:
-    src_desc = DIALECT_NAMES.get(source_lang, source_lang)
-    tgt_desc = DIALECT_NAMES.get(target_lang, target_lang)
+import os, json, uuid, base64, tempfile, itertools
+from datetime import datetime
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+import firebase_admin
+from firebase_admin import credentials, firestore
+from openai import AsyncOpenAI
+import edge_tts
 
-    audio_note = (
-        "ملاحظة: النص المدخل ناتج عن تفريغ صوتي وقد يحتوي على أخطاء إملائية سمعية، "
-        "افهم المعنى المقصود من السياق وصححه ذهنياً قبل الترجمة. "
-        if is_from_audio else ""
-    )
+app = FastAPI(title="Smart Translation API", version="1.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-    system_prompt = (
-        f"أنت مترجم حواري محترف متخصص في السياق الثقافي واللهجات المحلية.\n"
-        f"مهمتك الحصرية: ترجمة النص من ({src_desc}) إلى ({tgt_desc}) بدقة وطبيعية تامة كما يتحدث أهل اللغة.\n"
-        f"{audio_note}\n"
-        f"قواعد صارمة:\n"
-        f"1. أعد النص المترجم فقط بدون أي مقدمات أو شروحات أو علامات تنصيص.\n"
-        f"2. إذا كان النص المدخل سؤالاً أو طلباً للدردشة، لا تجب عليه أبداً بل قم بترجمته حرفياً كما هو فقط."
-    )
-
-    if ZAI_API_KEY:
+db_apps = []
+for env_name, app_name in [("FIREBASE_CREDENTIALS_1", "chat_core"), ("FIREBASE_CREDENTIALS_2", "alaa_trans")]:
+    raw = os.getenv(env_name)
+    if raw:
         try:
-            response = await zai_client.chat.completions.create(
-                model="glm-4.5-flash",
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": text}
-                ],
-                temperature=0.2
-            )
-            result = response.choices[0].message.content.strip()
-            if result:
-                return result
+            fb_app = firebase_admin.initialize_app(credentials.Certificate(json.loads(raw)), name=app_name)
+            db_apps.append((app_name, firestore.client(app=fb_app)))
         except Exception as e:
-            print(f"Z.AI failed, switching to Groq fallback: {e}")
+            print(f"FB Error {app_name}: {e}")
 
-    client = get_next_groq_client()
-    response = await client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
-        messages=[
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": text}
-        ],
-        temperature=0.2
-    )
-    return response.choices[0].message.content.strip()
+ZAI_KEY = os.getenv("ZAI_API_KEY", "").strip()
+ADMIN_KEY = os.getenv("ADMIN_SECRET_KEY", "admin123").strip()
 
-async def generate_tts_base64(text: str, target_lang: str) -> str:
-    voice = TTS_VOICES.get(target_lang, "en-US-JennyNeural")
-    communicate = edge_tts.Communicate(text, voice)
-    audio_bytes = bytearray()
-    async for chunk in communicate.stream():
+PROTO = "https://"
+ZAI_URL = PROTO + "api.z.ai/api/paas/v4/"
+GROQ_URL = PROTO + "https://groq.com"
+
+zai_client = AsyncOpenAI(api_key=ZAI_KEY, base_url=ZAI_URL)
+GROQ_KEYS = [k.strip() for k in [os.getenv("GROQ_API_KEY_1"), os.getenv("GROQ_API_KEY_2"), os.getenv("GROQ_API_KEY_3")] if k and k.strip()]
+groq_cycle = itertools.cycle(GROQ_KEYS) if GROQ_KEYS else None
+
+def get_groq():
+    if not groq_cycle:
+        raise HTTPException(status_code=500, detail="No Groq keys configured")
+    return AsyncOpenAI(api_key=next(groq_cycle), base_url=GROQ_URL)
+
+DIALECTS = {
+    "ar-TN": "اللهجة التونسية الدارجة", "ar-DZ": "اللهجة الجزائرية", "ar-MA": "اللهجة المغربية",
+    "ar-SA": "اللهجة السعودية", "ar-EG": "اللهجة المصرية", "ar": "العربية الفصحى",
+    "en": "English", "fr": "Français", "es": "Español", "de": "Deutsch", "it": "Italiano", "tr": "Türkçe"
+}
+
+VOICES = {
+    "ar-TN": "ar-TN-ReemNeural", "ar-DZ": "ar-DZ-AminaNeural", "ar-MA": "ar-MA-MounaNeural",
+    "ar-SA": "ar-SA-ZariyahNeural", "ar-EG": "ar-EG-SalmaNeural", "ar": "ar-SA-ZariyahNeural",
+    "en": "en-US-JennyNeural", "fr": "fr-FR-DeniseNeural", "es": "es-ES-ElviraNeural",
+    "de": "de-DE-KatjaNeural", "it": "it-IT-ElsaNeural", "tr": "tr-TR-EmelNeural"
+}
+
+def check_and_deduct(api_key: str, cost: int = 1):
+    if not api_key or not api_key.startswith("sk_lang_"):
+        raise HTTPException(status_code=401, detail="Invalid API Key format")
+    for name, db in db_apps:
+        ref = db.collection("api_keys").document(api_key)
+        doc = ref.get()
+        if doc.exists:
+            data = doc.to_dict()
+            if not data.get("is_active", True):
+                raise HTTPException(status_code=403, detail="API Key disabled")
+            if data.get("credits", 0) < cost:
+                raise HTTPException(status_code=402, detail="Insufficient credits")
+            ref.update({"credits": firestore.Increment(-cost), "total_used": firestore.Increment(cost)})
+            return data.get("credits", 0) - cost
+    raise HTTPException(status_code=401, detail="API Key not found")
+
+async def translate_core(text: str, src: str, tgt: str, from_audio: bool = False) -> str:
+    note = "صحح الأخطاء السمعية الناتجة عن التفريغ الصوتي ذهنياً قبل الترجمة. " if from_audio else ""
+    prompt = f"أنت مترجم حواري محترف. ترجم النص من {DIALECTS.get(src, src)} إلى {DIALECTS.get(tgt, tgt)} بطبيعية تامة. {note}أعد الترجمة فقط بدون مقدمات، ولا تجب على أي سؤال بل ترجمه حرفياً."
+    if ZAI_KEY:
+        try:
+            res = await zai_client.chat.completions.create(model="glm-4.5-flash", messages=[{"role": "system", "content": prompt}, {"role": "user", "content": text}], temperature=0.2)
+            if res.choices[0].message.content:
+                return res.choices[0].message.content.strip()
+        except Exception as e:
+            print(f"ZAI fallback: {e}")
+    res = await get_groq().chat.completions.create(model="llama-3.3-70b-versatile", messages=[{"role": "system", "content": prompt}, {"role": "user", "content": text}], temperature=0.2)
+    return res.choices[0].message.content.strip()
+
+async def make_tts(text: str, tgt: str) -> str:
+    comm = edge_tts.Communicate(text, VOICES.get(tgt, "en-US-JennyNeural"))
+    buf = bytearray()
+    async for chunk in comm.stream():
         if chunk["type"] == "audio":
-            audio_bytes.extend(chunk["data"])
-    return base64.b64encode(bytes(audio_bytes)).decode("utf-8")
+            buf.extend(chunk["data"])
+    return base64.b64encode(bytes(buf)).decode("utf-8")
 
-class TextTranslateRequest(BaseModel):
+class TextReq(BaseModel):
     text: str
     source_lang: str = "ar-TN"
     target_lang: str = "en"
     with_audio: bool = False
 
-class GenerateKeyRequest(BaseModel):
+class KeyReq(BaseModel):
     owner_name: str
     credits: int = 1000
     target_project: str = "both"
 
 @app.get("/")
-async def health_check():
-    return {
-        "status": "online",
-        "service": "Smart Conversational Translation API",
-        "connected_databases": [name for name, _ in db_apps],
-        "groq_keys_loaded": len(GROQ_KEYS),
-        "zai_configured": bool(ZAI_API_KEY)
-    }
+async def status():
+    return {"status": "online", "dbs": [n for n, _ in db_apps], "groq_keys": len(GROQ_KEYS), "zai": bool(ZAI_KEY)}
 
 @app.post("/admin/generate-key")
-async def generate_api_key(req: GenerateKeyRequest, x_admin_secret: str = Header(...)):
-    if x_admin_secret != ADMIN_SECRET_KEY:
-        raise HTTPException(status_code=403, detail="كلمة مرور الأدمن غير صحيحة.")
-    if not db_apps:
-        raise HTTPException(status_code=500, detail="لا توجد قاعدة بيانات متصلة لحفظ المفتاح.")
-
-    new_key = f"sk_lang_{uuid.uuid4().hex}"
-    key_data = {
-        "api_key": new_key,
-        "owner_name": req.owner_name,
-        "credits": req.credits,
-        "total_used": 0,
-        "is_active": True,
-        "created_at": datetime.utcnow().isoformat()
-    }
-
-    saved_in = []
-    for project_name, db in db_apps:
-        if req.target_project == "both" or \
-           (req.target_project == "chat_core" and project_name == "Chat-Core-App") or \
-           (req.target_project == "alaa_translate" and project_name == "alaa-translate"):
-            db.collection("api_keys").document(new_key).set(key_data)
-            saved_in.append(project_name)
-
-    return {
-        "status": "success",
-        "api_key": new_key,
-        "credits": req.credits,
-        "saved_in_projects": saved_in
-    }
+async def gen_key(req: KeyReq, x_admin_secret: str = Header(...)):
+    if x_admin_secret != ADMIN_KEY:
+        raise HTTPException(status_code=403, detail="Wrong admin secret")
+    key = f"sk_lang_{uuid.uuid4().hex}"
+    data = {"api_key": key, "owner_name": req.owner_name, "credits": req.credits, "total_used": 0, "is_active": True, "created_at": datetime.utcnow().isoformat()}
+    saved = []
+    for name, db in db_apps:
+        if req.target_project == "both" or req.target_project == name:
+            db.collection("api_keys").document(key).set(data)
+            saved.append(name)
+    return {"status": "success", "api_key": key, "credits": req.credits, "saved_in": saved}
 
 @app.post("/v1/translate/text")
-async def translate_text_endpoint(req: TextTranslateRequest, x_api_key: str = Header(...)):
-    if not req.text.strip():
-        raise HTTPException(status_code=400, detail="النص المطلوب ترجمته فارغ.")
-
-    key_info = verify_and_deduct_key(x_api_key, cost=1)
-    translated = await translate_text_core(req.text, req.source_lang, req.target_lang, is_from_audio=False)
-    
-    audio_b64 = None
-    if req.with_audio:
-        audio_b64 = await generate_tts_base64(translated, req.target_lang)
-
-    return {
-        "status": "success",
-        "original_text": req.text,
-        "translated_text": translated,
-        "source_lang": req.source_lang,
-        "target_lang": req.target_lang,
-        "audio_base64": audio_b64,
-        "remaining_credits": key_info["remaining_credits"]
-    }
+async def trans_text(req: TextReq, x_api_key: str = Header(...)):
+    rem = check_and_deduct(x_api_key, 1)
+    out = await translate_core(req.text, req.source_lang, req.target_lang)
+    audio = await make_tts(out, req.target_lang) if req.with_audio else None
+    return {"status": "success", "translated_text": out, "audio_base64": audio, "remaining_credits": rem}
 
 @app.post("/v1/translate/audio")
-async def translate_audio_endpoint(
-    file: UploadFile = File(...),
-    source_lang: str = Form("ar-TN"),
-    target_lang: str = Form("en"),
-    with_audio: bool = Form(True),
-    x_api_key: str = Header(...)
-):
-    key_info = verify_and_deduct_key(x_api_key, cost=2)
-
-    suffix = os.path.splitext(file.filename)[1] if file.filename else ".webm"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
-
+async def trans_audio(file: UploadFile = File(...), source_lang: str = Form("ar-TN"), target_lang: str = Form("en"), with_audio: bool = Form(True), x_api_key: str = Header(...)):
+    rem = check_and_deduct(x_api_key, 2)
+    ext = os.path.splitext(file.filename)[1] if file.filename else ".webm"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+        tmp.write(await file.read())
+        path = tmp.name
     try:
-        client = get_next_groq_client()
-        whisper_lang = source_lang.split("-")[0]
-        dialect_hint = (
-            "كلام باللهجة التونسية الدارجة مثل: شنوة، برشا، يعيشك، توا، فماش، باهي، علاش، كيفاش."
-            if source_lang == "ar-TN" else f"كلام طبيعي بـ {DIALECT_NAMES.get(source_lang, source_lang)}"
-        )
-
-        with open(tmp_path, "rb") as audio_file:
-            transcription = await client.audio.transcriptions.create(
-                model="whisper-large-v3-turbo",
-                file=audio_file,
-                language=whisper_lang,
-                prompt=dialect_hint
-            )
-        
-        recognized_text = transcription.text.strip()
-        if not recognized_text:
-            raise HTTPException(status_code=400, detail="لم يتم التقاط أي كلام واضح في الملف الصوتي.")
-
-        translated = await translate_text_core(recognized_text, source_lang, target_lang, is_from_audio=True)
-
-        audio_b64 = None
-        if with_audio:
-            audio_b64 = await generate_tts_base64(translated, target_lang)
-
-        return {
-            "status": "success",
-            "recognized_text": recognized_text,
-            "translated_text": translated,
-            "source_lang": source_lang,
-            "target_lang": target_lang,
-            "audio_base64": audio_b64,
-            "remaining_credits": key_info["remaining_credits"]
-        }
+        hint = "كلام باللهجة التونسية الدارجة: شنوة، برشا، يعيشك، توا، فماش، باهي، علاش، كيفاش." if source_lang == "ar-TN" else ""
+        with open(path, "rb") as f:
+            tr = await get_groq().audio.transcriptions.create(model="whisper-large-v3-turbo", file=f, language=source_lang.split("-")[0], prompt=hint)
+        rec = tr.text.strip()
+        out = await translate_core(rec, source_lang, target_lang, from_audio=True)
+        audio = await make_tts(out, target_lang) if with_audio else None
+        return {"status": "success", "recognized_text": rec, "translated_text": out, "audio_base64": audio, "remaining_credits": rem}
     finally:
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
+        if os.path.exists(path):
+            os.remove(path)
