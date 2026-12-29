@@ -1,253 +1,284 @@
 import os
 import json
 import uuid
-import secrets
+import base64
+import tempfile
 import itertools
-import edge_tts
-import firebase_admin
-from firebase_admin import credentials, firestore
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Security, Depends
-from fastapi.security.api_key import APIKeyHeader
-from fastapi.responses import FileResponse
+from datetime import datetime
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Header, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
-from openai import AsyncOpenAI
 
+import firebase_admin
+from firebase_admin import credentials, firestore
+from openai import AsyncOpenAI
+import edge_tts
+
+# ==========================================
+# 1. إعداد التطبيق وصلاحيات الوصول (CORS)
+# ==========================================
 app = FastAPI(
-    title="Smart Conversational Language & Key Platform API",
-    description="API متخصص في الترجمة الحوارية واللهجات المحلية مع نظام توليد وإدارة المفاتيح عبر Firebase"
+    title="Smart Conversational Translation API",
+    description="API ترجمة حوارية فورية (نص وصوت) مع دعم اللهجات وإدارة مفاتيح API",
+    version="1.0.0"
 )
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 # ==========================================
-# 1. إعداد الاتصال بقاعدتي بيانات Firebase
+# 2. ربط قواعد بيانات Firebase (المشروعين)
 # ==========================================
-databases = []
+db_apps = []
 
-for i, env_name in enumerate(["FIREBASE_CREDENTIALS_1", "FIREBASE_CREDENTIALS_2"], start=1):
-    creds_json = os.getenv(env_name)
-    if creds_json:
-        try:
-            cred_dict = json.loads(creds_json)
-            cred = credentials.Certificate(cred_dict)
-            app_name = f"firebase_project_{i}"
-            if app_name not in firebase_admin._apps:
-                app_instance = firebase_admin.initialize_app(cred, name=app_name)
-            else:
-                app_instance = firebase_admin.get_app(name=app_name)
-            databases.append(firestore.client(app=app_instance))
-            print(f"تم الاتصال بنجاح بقاعدة بيانات Firebase رقم {i}")
-        except Exception as e:
-            print(f"خطأ في الاتصال بـ {env_name}: {e}")
+def init_firebase_project(env_var_name: str, app_name: str):
+    cred_json_str = os.getenv(env_var_name)
+    if not cred_json_str:
+        print(f"Warning: {env_var_name} not found in environment variables.")
+        return None
+    try:
+        cred_dict = json.loads(cred_json_str)
+        cred = credentials.Certificate(cred_dict)
+        fb_app = firebase_admin.initialize_app(cred, name=app_name)
+        return firestore.client(app=fb_app)
+    except Exception as e:
+        print(f"Error initializing {app_name}: {e}")
+        return None
+
+db1 = init_firebase_project("FIREBASE_CREDENTIALS_1", "chat_core_app")
+db2 = init_firebase_project("FIREBASE_CREDENTIALS_2", "alaa_translate_app")
+
+if db1:
+    db_apps.append(("Chat-Core-App", db1))
+if db2:
+    db_apps.append(("alaa-translate", db2))
 
 # ==========================================
-# 2. إعداد محركات الذكاء الاصطناعي وتدوير مفاتيح Groq
+# 3. إعداد محركات الذكاء الاصطناعي وتدوير المفاتيح
 # ==========================================
+ZAI_API_KEY = os.getenv("ZAI_API_KEY", "")
+ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "admin123")
+
 zai_client = AsyncOpenAI(
-    api_key=os.getenv("ZAI_API_KEY", ""),
+    api_key=ZAI_API_KEY,
     base_url="https://z.ai"
 )
 
-GROQ_KEYS = [
-    os.getenv("GROQ_API_KEY_1", ""),
-    os.getenv("GROQ_API_KEY_2", ""),
-    os.getenv("GROQ_API_KEY_3", "")
+RAW_GROQ_KEYS = [
+    os.getenv("GROQ_API_KEY_1"),
+    os.getenv("GROQ_API_KEY_2"),
+    os.getenv("GROQ_API_KEY_3"),
 ]
-VALID_GROQ_KEYS = [k.strip() for k in GROQ_KEYS if k and k.strip()]
-groq_key_cycle = itertools.cycle(VALID_GROQ_KEYS) if VALID_GROQ_KEYS else None
+GROQ_KEYS = [k.strip() for k in RAW_GROQ_KEYS if k and k.strip()]
+groq_key_cycle = itertools.cycle(GROQ_KEYS) if GROQ_KEYS else None
 
-def get_next_groq_client():
+def get_next_groq_client() -> AsyncOpenAI:
     if not groq_key_cycle:
-        raise HTTPException(status_code=500, detail="لا توجد مفاتيح Groq مفعلة في السيرفر")
-    next_key = next(groq_key_cycle)
-    return AsyncOpenAI(api_key=next_key, base_url="https://groq.com")
+        raise HTTPException(status_code=500, detail="لا توجد مفاتيح Groq مفعلة في السيرفر.")
+    key = next(groq_key_cycle)
+    return AsyncOpenAI(
+        api_key=key,
+        base_url="https://groq.com"
+    )
 
 # ==========================================
-# 3. قاموس اللغات واللهجات والأصوات المخصصة
+# 4. خريطة اللهجات والأصوات (Edge-TTS)
 # ==========================================
-SUPPORTED_LANGUAGES = {
-    "ar-TN": {"name": "العربية (اللهجة التونسية)", "voice": "ar-TN-ReemNeural"},
-    "ar-DZ": {"name": "العربية (اللهجة الجزائرية)", "voice": "ar-DZ-AminaNeural"},
-    "ar-MA": {"name": "العربية (اللهجة المغربية)", "voice": "ar-MA-MounaNeural"},
-    "ar-SA": {"name": "العربية (الخليجية / الفصحى)", "voice": "ar-SA-ZariyahNeural"},
-    "ar-EG": {"name": "العربية (اللهجة المصرية)", "voice": "ar-EG-SalmaNeural"},
-    "en-US": {"name": "الإنجليزية (الأمريكية)", "voice": "en-US-AriaNeural"},
-    "fr-FR": {"name": "الفرنسية", "voice": "fr-FR-DeniseNeural"},
-    "es-ES": {"name": "الإسبانية", "voice": "es-ES-ElviraNeural"},
-    "de-DE": {"name": "الألمانية", "voice": "de-DE-KatjaNeural"},
-    "it-IT": {"name": "الإيطالية", "voice": "it-IT-ElsaNeural"},
-    "tr-TR": {"name": "التركية", "voice": "tr-TR-EmelNeural"}
+DIALECT_NAMES = {
+    "ar-TN": "اللهجة التونسية الدارجة",
+    "ar-DZ": "اللهجة الجزائرية الدارجة",
+    "ar-MA": "اللهجة المغربية الدارجة",
+    "ar-SA": "اللهجة السعودية / الخليجية",
+    "ar-EG": "اللهجة المصرية",
+    "ar": "اللغة العربية الفصحى",
+    "en": "الإنجليزية (English)",
+    "fr": "الفرنسية (Français)",
+    "es": "الإسبانية (Español)",
+    "de": "الألمانية (Deutsch)",
+    "it": "الإيطالية (Italiano)",
+    "tr": "التركية (Türkçe)"
+}
+
+TTS_VOICES = {
+    "ar-TN": "ar-TN-ReemNeural",
+    "ar-DZ": "ar-DZ-AminaNeural",
+    "ar-MA": "ar-MA-MounaNeural",
+    "ar-SA": "ar-SA-ZariyahNeural",
+    "ar-EG": "ar-EG-SalmaNeural",
+    "ar": "ar-SA-ZariyahNeural",
+    "en": "en-US-JennyNeural",
+    "fr": "fr-FR-DeniseNeural",
+    "es": "es-ES-ElviraNeural",
+    "de": "de-DE-KatjaNeural",
+    "it": "it-IT-ElsaNeural",
+    "tr": "tr-TR-EmelNeural"
 }
 
 # ==========================================
-# 4. نظام الحماية وتوليد المفاتيح (للمشروعين)
+# 5. دوال التحقق من مفاتيح API وخصم الرصيد
 # ==========================================
-ADMIN_SECRET = os.getenv("ADMIN_SECRET_KEY", "admin_secret_2026")
-api_key_header = APIKeyHeader(name="X-API-Key", auto_error=False)
-
-async def verify_and_deduct_key(api_key: str = Security(api_key_header)):
-    if not api_key:
-        raise HTTPException(status_code=401, detail="مطلوب إرفاق مفتاح X-API-Key في الترويسة")
+def verify_and_deduct_key(api_key: str, cost: int = 1):
+    if not api_key or not api_key.startswith("sk_lang_"):
+        raise HTTPException(status_code=401, detail="صيغة مفتاح API غير صحيحة.")
     
-    if api_key == ADMIN_SECRET:
-        return {"owner": "Admin", "credits": 999999}
+    if not db_apps:
+        raise HTTPException(status_code=500, detail="قواعد بيانات Firebase غير متصلة.")
 
-    if not databases:
-        raise HTTPException(status_code=500, detail="قواعد بيانات Firebase غير متصلة")
-
-    for db_instance in databases:
-        doc_ref = db_instance.collection("api_keys").document(api_key)
+    for project_name, db in db_apps:
+        doc_ref = db.collection("api_keys").document(api_key)
         doc = doc_ref.get()
-        
         if doc.exists:
             data = doc.to_dict()
-            if not data.get("is_active", False):
-                raise HTTPException(status_code=403, detail="تم إيقاف هذا المفتاح من الإدارة")
+            if not data.get("is_active", True):
+                raise HTTPException(status_code=403, detail="هذا المفتاح معطل حالياً.")
             
             credits = data.get("credits", 0)
-            if credits <= 0:
-                raise HTTPException(status_code=402, detail="انتهى رصيد الترجمة لهذا المفتاح")
+            if credits < cost:
+                raise HTTPException(status_code=402, detail="رصيد الترجمة غير كافٍ لهذا المفتاح.")
             
-            doc_ref.update({"credits": firestore.Increment(-1)})
-            return data
-
-    raise HTTPException(status_code=403, detail="مفتاح API غير صالح أو غير موجود")
+            doc_ref.update({
+                "credits": firestore.Increment(-cost),
+                "total_used": firestore.Increment(cost),
+                "last_used_at": datetime.utcnow().isoformat()
+            })
+            return {"project": project_name, "remaining_credits": credits - cost}
+            
+    raise HTTPException(status_code=401, detail="مفتاح API غير موجود.")
 
 # ==========================================
-# 5. محرك فهم الصوت والترجمة الحوارية المتخصصة
+# 6. دوال الترجمة والنطق الصوتي
 # ==========================================
-class DialogueTranslateRequest(BaseModel):
-    text: str
-    source_lang: str = "ar-TN"
-    target_lang: str = "en-US"
-    tone: str = "حواري طبيعي"
-    context: Optional[str] = None
+async def translate_text_core(text: str, source_lang: str, target_lang: str, is_from_audio: bool = False) -> str:
+    src_desc = DIALECT_NAMES.get(source_lang, source_lang)
+    tgt_desc = DIALECT_NAMES.get(target_lang, target_lang)
 
-async def transcribe_smart_audio(audio_file, source_lang: str) -> str:
-    client = get_next_groq_client()
-    is_arabic = source_lang.startswith("ar")
-    lang_code = "ar" if is_arabic else source_lang.split("-")[0]
-    
-    dialect_hints = {
-        "ar-TN": "كلام باللهجة التونسية والعربية الدارجة: شنوة أحوالك، برشا، باهي، يعيشك، توا، علاش، فماش.",
-        "ar-DZ": "كلام باللهجة الجزائرية: واش راك، بزاف، صحيت، درك، علاش.",
-        "ar-MA": "كلام باللهجة المغربية: كيداير، بزاف، واخا، دابا، علاش."
-    }
-    prompt_hint = dialect_hints.get(source_lang, "")
-
-    transcription = await client.audio.transcriptions.create(
-        model="whisper-large-v3-turbo",
-        file=audio_file,
-        language=lang_code,
-        prompt=prompt_hint,
-        temperature=0.0
+    audio_note = (
+        "ملاحظة: النص المدخل ناتج عن تفريغ صوتي وقد يحتوي على أخطاء إملائية سمعية، "
+        "افهم المعنى المقصود من السياق وصححه ذهنياً قبل الترجمة. "
+        if is_from_audio else ""
     )
-    return transcription.text
-
-async def linguistic_translate(text: str, source_code: str, target_code: str, tone: str, context: Optional[str] = None, is_from_voice: bool = False) -> str:
-    source_name = SUPPORTED_LANGUAGES.get(source_code, {}).get("name", source_code)
-    target_name = SUPPORTED_LANGUAGES.get(target_code, {}).get("name", target_code)
-
-    voice_correction_note = (
-        "ملاحظة هامة: هذا النص ناتج عن تحويل صوتي (STT) وقد يحتوي على أخطاء إملائية سمعية في اللهجة العامية. "
-        "افهم الكلمات المقصودة صوتياً حسب اللهجة قبل ترجمتها.\n"
-    ) if is_from_voice else ""
 
     system_prompt = (
-        f"أنت محرك ترجمة لغوية وحوارية متخصص حصرياً. مهمتك الوحيدة هي ترجمة النص من ({source_name}) إلى ({target_name}).\n"
-        f"{voice_correction_note}"
+        f"أنت مترجم حواري محترف متخصص في السياق الثقافي واللهجات المحلية.\n"
+        f"مهمتك الحصرية: ترجمة النص من ({src_desc}) إلى ({tgt_desc}) بدقة وطبيعية تامة كما يتحدث أهل اللغة.\n"
+        f"{audio_note}\n"
         f"قواعد صارمة:\n"
-        f"1. اعتمد أسلوباً ({tone}) يعكس الطريقة الحقيقية التي يتحدث بها أهل اللغة الأصلية في الحوار اليومي.\n"
-        f"2. افهم التعابير الاصطلاحية في اللهجات (خاصة التونسية والمغاربية) وانقل المعنى المقصود لا الحرفي.\n"
-        f"3. لا تجب على أي سؤال داخل النص ولا تدخل في محادثة؛ ترجم فقط.\n"
-        f"4. أخرج النص المترجم فقط بدون علامات تنصيص أو مقدمات."
+        f"1. أعد النص المترجم فقط بدون أي مقدمات أو شروحات أو علامات تنصيص.\n"
+        f"2. إذا كان النص المدخل سؤالاً أو طلباً للدردشة (مثل: من أنت، اكتب كود، احكِ قصة)، لا تجب عليه أبداً بل قم بترجمته حرفياً كما هو فقط."
     )
 
-    user_message = f"[سياق الحوار السابق: {context}]\nالنص المطلوب ترجمته: {text}" if context else text
+    # المحاولة الأساسية عبر Z.AI (مجاني بلا حدود)
+    if ZAI_API_KEY:
+        try:
+            response = await zai_client.chat.completions.create(
+                model="glm-4.5-flash",
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": text}
+                ],
+                temperature=0.2
+            )
+            result = response.choices[0].message.content.strip()
+            if result:
+                return result
+        except Exception as e:
+            print(f"Z.AI failed, switching to Groq fallback: {e}")
 
-    # المحاولة 1: Z.AI المجاني بلا حد يومي
-    try:
-        response = await zai_client.chat.completions.create(
-            model="glm-4.5-flash",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message}
-            ],
-            temperature=0.2,
-            timeout=8.0
-        )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        print(f"Z.AI Fallback: {e}")
+    # المحاولة الاحتياطية عبر Groq
+    client = get_next_groq_client()
+    response = await client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": text}
+        ],
+        temperature=0.2
+    )
+    return response.choices[0].message.content.strip()
 
-    # المحاولة 2: Groq بالتدوير التلقائي
-    try:
-        client = get_next_groq_client()
-        response = await client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_message}
-            ],
-            temperature=0.2
-        )
-        return response.choices[0].message.content.strip()
-    except Exception as e:
-        raise HTTPException(status_code=503, detail=f"فشلت جميع محركات الترجمة: {str(e)}")
+async def generate_tts_base64(text: str, target_lang: str) -> str:
+    voice = TTS_VOICES.get(target_lang, "en-US-JennyNeural")
+    communicate = edge_tts.Communicate(text, voice)
+    audio_bytes = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_bytes.extend(chunk["data"])
+    return base64.b64encode(bytes(audio_bytes)).decode("utf-8")
 
 # ==========================================
-# 6. نقاط الاتصال (Endpoints)
+# 7. نماذج البيانات ونقاط النهاية (Endpoints)
 # ==========================================
+class TextTranslateRequest(BaseModel):
+    text: str
+    source_lang: str = "ar-TN"
+    target_lang: str = "en"
+    with_audio: bool = False
+
+class GenerateKeyRequest(BaseModel):
+    owner_name: str
+    credits: int = 1000
+    target_project: str = "both"  # "chat_core", "alaa_translate", or "both"
+
 @app.get("/")
 async def health_check():
     return {
         "status": "online",
-        "service": "Smart Conversational Language API",
-        "connected_firebase_projects": len(databases)
+        "service": "Smart Conversational Translation API",
+        "connected_databases": [name for name, _ in db_apps],
+        "groq_keys_loaded": len(GROQ_KEYS),
+        "zai_configured": bool(ZAI_API_KEY)
     }
-
-@app.get("/languages")
-async def get_supported_languages():
-    return {"supported_languages": SUPPORTED_LANGUAGES}
 
 @app.post("/admin/generate-key")
-async def generate_new_api_key(
-    owner_name: str, 
-    initial_credits: int = 5000, 
-    project_number: int = 1, 
-    admin_key: str = Security(api_key_header)
-):
-    if admin_key != ADMIN_SECRET:
-        raise HTTPException(status_code=403, detail="غير مصرح لك بتوليد المفاتيح")
+async def generate_api_key(req: GenerateKeyRequest, x_admin_secret: str = Header(...)):
+    if x_admin_secret != ADMIN_SECRET_KEY:
+        raise HTTPException(status_code=403, detail="كلمة مرور الأدمن غير صحيحة.")
     
-    idx = project_number - 1
-    if idx < 0 or idx >= len(databases):
-        raise HTTPException(status_code=400, detail="رقم المشروع غير صحيح (اختر 1 أو 2)")
+    if not db_apps:
+        raise HTTPException(status_code=500, detail="لا توجد قاعدة بيانات متصلة لحفظ المفتاح.")
 
-    new_key = f"sk_lang_{secrets.token_hex(16)}"
-    databases[idx].collection("api_keys").document(new_key).set({
-        "owner": owner_name,
-        "credits": initial_credits,
-        "is_active": True,
-        "created_at": firestore.SERVER_TIMESTAMP
-    })
-    return {
-        "status": "success",
-        "saved_in_project": project_number,
+    new_key = f"sk_lang_{uuid.uuid4().hex}"
+    key_data = {
         "api_key": new_key,
-        "owner": owner_name,
-        "credits": initial_credits
+        "owner_name": req.owner_name,
+        "credits": req.credits,
+        "total_used": 0,
+        "is_active": True,
+        "created_at": datetime.utcnow().isoformat()
     }
 
-@app.post("/translate/text", dependencies=[Depends(verify_and_deduct_key)])
-async def translate_text_endpoint(req: DialogueTranslateRequest):
-    translated = await linguistic_translate(req.text, req.source_lang, req.target_lang, req.tone, req.context, is_from_voice=False)
+    saved_in = []
+    for project_name, db in db_apps:
+        if req.target_project == "both" or \
+           (req.target_project == "chat_core" and project_name == "Chat-Core-App") or \
+           (req.target_project == "alaa_translate" and project_name == "alaa-translate"):
+            db.collection("api_keys").document(new_key).set(key_data)
+            saved_in.append(project_name)
+
     return {
-        "source_lang": req.source_lang,
+        "status": "success",
+        "api_key": new_key,
+        "credits": req.credits,
+        "saved_in_projects": saved_in
+    }
+
+@app.post("/v1/translate/text")
+async def translate_text_endpoint(req: TextTranslateRequest, x_api_key: str = Header(...)):
+    if not req.text.strip():
+        raise HTTPException(status_code=400, detail="النص المطلوب ترجمته فارغ.")
+
+    key_info = verify_and_deduct_key(x_api_key, cost=1)
+    translated = await translate_text_core(req.text, req.source_lang, req.target_lang, is_from_audio=False)
+    
+    audio_b64 = None
+    if req.with_audio:
+        audio_b64 = await generate_tts_base64(translated, req.target_lang)
+
+    return {
