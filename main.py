@@ -251,4 +251,3 @@ async def generate_new_api_key(
 async def translate_text_endpoint(req: DialogueTranslateRequest):
     translated = await linguistic_translate(req.text, req.source_lang, req.target_lang, req.tone, req.context, is_from_voice=False)
     return {
-
