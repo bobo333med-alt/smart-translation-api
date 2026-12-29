@@ -26,7 +26,7 @@ ADMIN_KEY = os.getenv("ADMIN_SECRET_KEY", "admin123").strip()
 
 PROTO = "https://"
 ZAI_URL = PROTO + "api.z.ai/api/paas/v4/"
-GROQ_URL = PROTO + "https://groq.com"
+GROQ_URL = "https://api.groq.com/openai/v1"
 
 zai_client = AsyncOpenAI(api_key=ZAI_KEY, base_url=ZAI_URL)
 GROQ_KEYS = [k.strip() for k in [os.getenv("GROQ_API_KEY_1"), os.getenv("GROQ_API_KEY_2"), os.getenv("GROQ_API_KEY_3")] if k and k.strip()]
