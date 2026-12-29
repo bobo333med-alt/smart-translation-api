@@ -102,7 +102,6 @@ async def verify_and_deduct_key(api_key: str = Security(api_key_header)):
     if not databases:
         raise HTTPException(status_code=500, detail="قواعد بيانات Firebase غير متصلة")
 
-    # البحث عن المفتاح في كلا المشروعين
     for db_instance in databases:
         doc_ref = db_instance.collection("api_keys").document(api_key)
         doc = doc_ref.get()
@@ -251,3 +250,4 @@ async def generate_new_api_key(
 async def translate_text_endpoint(req: DialogueTranslateRequest):
     translated = await linguistic_translate(req.text, req.source_lang, req.target_lang, req.tone, req.context, is_from_voice=False)
     return {
+        "source_lang": req.source_lang,
